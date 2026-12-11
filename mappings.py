@@ -49,7 +49,10 @@ CLIENT_TYPE_MAPPING = {
     68: "Real-Time STT",
     69: "RTLS Fallback HLS",
     70: "TEN Gateway",
-    71: "SIP Gateway"
+    71: "SIP Gateway",
+    73: "CLIENT_RAW_RECORDING",
+    76: "CLIENT_CLOUD_RECORDING_BACK_UP",
+    77: "CLIENT_RAW_RECORDING_BACK_UP"
 }
 
 def get_client_type_name(client_type_id):
