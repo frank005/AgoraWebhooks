@@ -265,10 +265,10 @@ chmod +x monitor_service.sh scripts/backup_db.sh start_service.sh
 sudo systemctl enable agora-webhooks agora-webhooks-monitor >/dev/null
 if [ "${ENABLE_BACKUPS:-0}" = "1" ]; then
     sudo systemctl enable --now agora-webhooks-backup.timer >/dev/null
-    log_info "Nightly backup timer enabled"
+    print_status "Nightly backup timer enabled"
 else
     sudo systemctl disable --now agora-webhooks-backup.timer >/dev/null 2>&1 || true
-    log_info "Nightly backups are off (set ENABLE_BACKUPS=1 to turn them on)"
+    print_status "Nightly backups are off (set ENABLE_BACKUPS=1 to turn them on)"
 fi
 sudo systemctl restart agora-webhooks
 sudo systemctl restart agora-webhooks-monitor
