@@ -7,9 +7,9 @@ A comprehensive Python-based webhook server for receiving and processing Agora v
 ### Core Functionality
 - **Webhook Reception**: Receives Agora webhooks via HTTPS POST requests with route-based App ID handling
 - **Real-time Processing**: Processes webhook events and calculates usage metrics with intelligent session tracking
-- **Duplicate Prevention**: Advanced in-memory and database-based duplicate webhook detection
-- **Session Management**: Automatic channel session tracking with join/leave event correlation
-- **Smart Caching**: In-memory caching for performance optimization
+- **Duplicate Prevention**: Each NCS `noticeId` is stored once; repeat deliveries are acknowledged and skipped
+- **Session Management**: Automatic channel session tracking with join/leave event correlation, tolerant of out-of-order delivery
+- **Other Agora products**: Webhooks for non-RTC products are acknowledged (200) and skipped
 
 ### Web Dashboard
 - **Beautiful UI**: Modern, responsive web interface with gradient design
@@ -33,12 +33,11 @@ A comprehensive Python-based webhook server for receiving and processing Agora v
 - **Historical Data**: Store and analyze historical webhook events
 
 ### Production Ready
-- **SSL/TLS Support**: Full HTTPS encryption for production deployments
-- **Systemd Integration**: Service management with automatic startup
-- **Nginx Reverse Proxy**: Production-grade web server configuration
-- **Health Monitoring**: Built-in health checks and monitoring endpoints
-- **Logging**: Comprehensive logging with configurable levels
-- **Security**: Firewall configuration and security headers
+- **TLS via nginx**: nginx terminates HTTPS (Let's Encrypt) and proxies to the app on `127.0.0.1:8080`
+- **Systemd Integration**: Hardened service unit, health monitor and nightly backup timer
+- **Health Monitoring**: `/health` endpoint plus `monitor_service.sh` (restarts a hung service)
+- **Logging**: Rotating log file (20 MB x 5 by default) plus the systemd journal
+- **Backups**: Online SQLite backups with integrity check and retention
 
 ## 🏗️ Architecture
 
@@ -87,7 +86,14 @@ cp env.example .env
 python start_dev.py
 ```
 
-The server will start on `http://localhost:8000`
+The server starts on `http://127.0.0.1:<PORT>` (the `PORT` in `.env`; `env.example` uses 8080).
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
 ### 5. Deploy to Production
 
@@ -105,12 +111,13 @@ Run the deployment script on your Ubuntu 24.04 server:
 ./deploy.sh
 ```
 
-The script will:
-- Install all dependencies (Python, nginx, certbot, etc.)
-- Prompt for your domain name
-- Configure the firewall (ports 22, 80, 443)
-- Set up SSL certificates via Let's Encrypt (optional)
-- Configure and start the service
+The script is safe to re-run. It:
+- Installs missing packages (no full system upgrade)
+- Creates the venv and `.env` only if they don't exist (`--force` regenerates `.env` and the nginx site, keeping backups)
+- Writes the systemd units (service, monitor, nightly backup timer), backing up any it changes
+- Creates the nginx site only if none exists (an existing site, e.g. one that also proxies other apps, is left alone)
+- Configures the firewall (ports 22, 80, 443) and optionally runs certbot
+- Restarts the service and checks `/health`
 
 **Important:** Before running certbot, ensure port 80 is open in your cloud provider's firewall/security group. Certbot needs port 80 to validate domain ownership.
 
@@ -403,9 +410,8 @@ Shows Web platform Cloud Recording host sessions on November 1, 2025.
 - **Raw Numeric Values**: Platform and Product ID display includes raw numeric values in muted text (e.g., "Web (7)", "RTC (1)") to avoid mapping errors
 
 ### Duplicate Prevention
-- **In-memory caching**: Fast detection of recent duplicate webhooks
-- **Database verification**: Comprehensive duplicate checking against historical data
-- **Configurable cache size**: Adjustable cache size for different deployment scenarios
+- **Database check**: every `noticeId` is unique in `webhook_events`; NCS redeliveries are acknowledged and skipped
+- **Repeated leaves / late joins**: a leave for an already-closed session, or a join that arrives after its leave, doesn't create extra or phantom sessions
 
 ### Session Tracking
 - **Automatic correlation**: Links join and leave events to create complete sessions
@@ -413,11 +419,10 @@ Shows Web platform Cloud Recording host sessions on November 1, 2025.
 - **Platform detection**: Identifies user platforms (Android, iOS, Web, etc.)
 - **Product mapping**: Supports RTC, Cloud Recording, Media Push/Pull
 
-### Performance Optimization
-- **Async processing**: Non-blocking webhook processing
-- **Smart caching**: In-memory caches for frequently accessed data
-- **Efficient queries**: Optimized database queries with proper indexing
-- **Background processing**: Separate worker processes for heavy operations
+### Performance
+- **Threadpool processing**: webhook processing and database-backed API calls run off the event loop, so heavy dashboard queries don't stall webhook intake
+- **SQLite WAL mode**: readers don't block the webhook writer
+- **Indexed queries**: composite indexes on app/channel/uid/time columns
 
 ## 📊 Monitoring
 
@@ -430,14 +435,26 @@ sudo systemctl status agora-webhooks
 ### View Logs
 
 ```bash
-# Service logs
+# Service logs (journal)
 sudo journalctl -u agora-webhooks -f
 
-# Application logs
-tail -f /var/log/agora-webhooks.log
+# Application log (in the app directory; rotated at LOG_MAX_MB x LOG_BACKUP_COUNT)
+tail -f agora_webhooks.log
 
-# Monitor script logs
-tail -f /var/log/agora-webhooks-monitor.log
+# Health monitor log
+tail -f service_monitor.log
+
+# Backups
+systemctl list-timers agora-webhooks-backup.timer
+ls -lh ~/backups/agora-webhooks/
+```
+
+### Data Retention
+
+```bash
+# See what would be trimmed, then do it (raw events only; sessions and metrics are kept)
+venv/bin/python scripts/prune_old_data.py --strip-payload-days 30 --delete-days 365 --dry-run
+venv/bin/python scripts/prune_old_data.py --strip-payload-days 30 --delete-days 365
 ```
 
 ### Health Check
@@ -449,6 +466,7 @@ curl https://your-domain.com/health
 ### Debug Information
 
 ```bash
+# Number of channel sessions currently tracked in memory
 curl https://your-domain.com/debug/cache
 ```
 
@@ -496,9 +514,8 @@ curl https://your-domain.com/debug/cache
    ```
 
 5. **Performance issues**
-   - Check cache hit rates in debug endpoint
-   - Monitor database query performance
-   - Review background worker status
+   - Check the database is in WAL mode: `sqlite3 agora_webhooks.db 'PRAGMA journal_mode;'`
+   - Trim old raw events with `scripts/prune_old_data.py`
 
 ## 🧪 Development
 
@@ -506,70 +523,42 @@ curl https://your-domain.com/debug/cache
 
 ```
 AgoraWebhooks/
-├── main.py              # FastAPI application
-├── config.py            # Configuration management
-├── database.py          # Database models and setup
-├── models.py            # Pydantic models
+├── main.py              # App setup, middleware, dashboard page
+├── routes/              # API routes: webhooks, channels, users, export, analytics
+├── analytics_utils.py   # Session analytics helpers
 ├── webhook_processor.py # Webhook processing logic
-├── mappings.py          # Platform and product mappings
-├── fix_emojis.py       # Utility script to fix broken emojis
-├── templates/           # HTML templates
-│   └── index.html      # Web dashboard
-├── old/                 # Archived files and tests
-│   └── tests/          # Test scripts
-├── requirements.txt     # Python dependencies
-├── deploy.sh           # Deployment script
-├── start_dev.py        # Development startup script
-└── README.md           # This file
+├── database.py          # Models, SQLite setup (WAL), automatic column migration
+├── models.py            # Pydantic models
+├── mappings.py          # Platform / product / client-type names (shared with the dashboard)
+├── config.py            # Configuration (.env)
+├── security.py          # Payload/export validation
+├── export_service.py    # Export generation
+├── templates/index.html # Dashboard HTML
+├── static/              # Dashboard CSS and JS
+├── scripts/             # backup_db.sh, prune_old_data.py
+├── tests/               # pytest suite
+├── deploy.sh            # Install / update script
+├── monitor_service.sh   # Health monitor (systemd service)
+├── start_dev.py         # Development server
+└── start_service.sh     # Restart via systemd
 ```
-
-### Utility Scripts
-
-**fix_emojis.py** - Fixes UTF-8 encoding issues that corrupt emojis to '??' or '?'
-- **Automatically runs before git commits** (via pre-commit hook)
-- **Automatically runs after git pull/merge** (via post-merge hook)
-- **Automatically runs during deployment** (via deploy.sh)
-- Run manually if needed: `python3 fix_emojis.py`
-- Automatically fixes all emojis in `main.py` and `templates/index.html`
-- Includes verification to ensure all emojis are properly restored
-- **Enhanced Protection**: The script now handles partial emoji corruption and edge cases
-
-**Emoji Protection System**:
-- ✅ **Git Hooks**: Pre-commit and post-merge hooks automatically fix emojis
-- ✅ **EditorConfig**: `.editorconfig` file ensures UTF-8 encoding for all editors
-- ✅ **Deploy Script**: Deployment automatically fixes emojis before deploying
-- ✅ **Manual Fix**: Run `python3 fix_emojis.py` anytime to fix broken emojis
-
-**Note**: Emojis may get corrupted when files are edited through certain tools that don't preserve UTF-8 encoding properly. The git hooks and EditorConfig file help prevent this, but if you notice broken emojis, simply run `python3 fix_emojis.py` to fix them automatically.
 
 ### Adding New Features
 
 1. **New Webhook Events**: Update `webhook_processor.py` to handle new event types
-2. **New Metrics**: Add new tables in `database.py` and update processing logic
-3. **New API Endpoints**: Add routes in `main.py`
-4. **UI Changes**: Modify `templates/index.html`
-5. **Platform Support**: Update `mappings.py` for new platforms or products
+2. **New Metrics**: Add columns/tables in `database.py` (new nullable columns are added automatically on startup)
+3. **New API Endpoints**: Add routes in the matching module under `routes/`
+4. **UI Changes**: `templates/index.html` (markup), `static/js/dashboard.js`, `static/css/dashboard.css`; always pass webhook data through `esc()` before inserting it into HTML
+5. **Platform Support**: Update `mappings.py` (the dashboard picks the names up automatically)
 
 ### Testing
 
-Test scripts are available in the `old/tests/` directory:
-- `test_webhook.py` - Basic webhook testing
-- `test_complete_session.py` - Session simulation
-- `test_duplicate_prevention.py` - Duplicate detection testing
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
-## 📈 Performance
-
-### Benchmarks
-- **Webhook Processing**: < 50ms average response time
-- **Database Queries**: Optimized with proper indexing
-- **Memory Usage**: < 100MB typical usage
-- **Concurrent Users**: Supports 1000+ concurrent webhook requests
-
-### Optimization Tips
-- Use SSD storage for database files
-- Configure appropriate cache sizes based on traffic
-- Monitor memory usage and adjust worker counts
-- Regular database maintenance and cleanup
+The suite uses a throwaway SQLite database and covers webhook processing (rejoins, duplicates, out-of-order events, other products), the optional signature check and login, and every API endpoint.
 
 ## 🤝 Contributing
 
@@ -589,11 +578,12 @@ For issues and questions:
 1. Check the troubleshooting section
 2. Review the logs
 3. Create an issue in the repository
-4. Check the `old/tests/` directory for test examples
+4. Run the test suite: `python -m pytest -q`
 
 ## 🔄 Changelog
 
 ### Recent Updates
+- ✅ **Review fixes (Dec 2026)**: fixed webhook loss on user re-join, acknowledge non-RTC products, HTML-escape all webhook data in the dashboard, threadpool processing + SQLite WAL, nightly backups, safe re-runnable deploy, UTC times in the dashboard, correct platform labels, out-of-order join/leave handling, automatic column migration, log rotation, data-retention script, route modules, static dashboard assets, pytest suite; optional NCS signature check and dashboard login (off by default)
 - ✅ **Fixed Date and Client Type Filters**: Resolved issue where date and client_type filters were not working correctly
   - Fixed SQLite datetime comparison by converting timezone-aware datetimes to naive UTC format
   - Fixed client_type parameter parsing to ensure proper integer conversion

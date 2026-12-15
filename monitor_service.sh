@@ -9,6 +9,8 @@ HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8080/health}"
 LOG_FILE="${MONITOR_LOG_FILE:-$SCRIPT_DIR/service_monitor.log}"
 MAX_RETRIES=3
 RETRY_DELAY=10
+# After MAX_RETRIES failed restarts, wait this long before trying again (avoids a restart storm)
+COOLDOWN=${MONITOR_COOLDOWN:-900}
 
 # Function to log messages
 log_message() {
@@ -72,8 +74,9 @@ while true; do
                     log_message "Restart attempt $retry_count failed"
                 fi
             else
-                log_message "Max retries reached. Service may need manual intervention"
+                log_message "Max retries reached. Service may need manual intervention; pausing ${COOLDOWN}s"
                 retry_count=0
+                sleep "$COOLDOWN"
             fi
         fi
     else
@@ -89,8 +92,9 @@ while true; do
                 log_message "Start attempt $retry_count failed"
             fi
         else
-            log_message "Max retries reached. Service may need manual intervention"
+            log_message "Max retries reached. Service may need manual intervention; pausing ${COOLDOWN}s"
             retry_count=0
+            sleep "$COOLDOWN"
         fi
     fi
     

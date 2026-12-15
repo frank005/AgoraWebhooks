@@ -4,20 +4,19 @@ Handles data export with various filters and formats
 """
 
 import csv
-import json
 import logging
 import uuid
 import zipfile
-import io
 from datetime import datetime, timedelta
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any
 from io import StringIO, BytesIO
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, or_
+from sqlalchemy import and_
 
 from database import WebhookEvent, ChannelSession, ChannelMetrics, UserMetrics, RoleEvent
-from models import ExportRequest, ExportResponse
+from models import ExportRequest
 from mappings import get_platform_name, get_product_name
+from timeutil import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +37,9 @@ class ExportService:
         
         # Set default date range if not provided (last 7 days)
         if not request.start_date:
-            request.start_date = datetime.utcnow() - timedelta(days=7)
+            request.start_date = utcnow() - timedelta(days=7)
         if not request.end_date:
-            request.end_date = datetime.utcnow()
+            request.end_date = utcnow()
         
         # Add one day to end_date to include the full day
         end_date_inclusive = request.end_date + timedelta(days=1)
@@ -57,7 +56,7 @@ class ExportService:
             "start_date": request.start_date.isoformat(),
             "end_date": request.end_date.isoformat(),
             "channel_filter": request.channel_name,
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": utcnow().isoformat(),
             "webhook_events": [],
             "sessions": [],
             "channel_metrics": [],
@@ -246,10 +245,6 @@ class ExportService:
     def _get_event_type_name(self, event_type: int) -> str:
         """Get human-readable event type name"""
         event_types = {
-            1: "User Joined Channel",
-            2: "User Left Channel", 
-            103: "User Joined Channel (RTC)",
-            104: "User Left Channel (RTC)",
             101: "Channel Created",
             102: "Channel Destroyed",
             103: "Broadcaster Join",
@@ -620,7 +615,7 @@ class ExportService:
     def validate_export_limits(self, request: ExportRequest) -> Dict[str, Any]:
         """Validate export request against limits"""
         # Estimate total records
-        end_date_inclusive = request.end_date + timedelta(days=1) if request.end_date else datetime.utcnow() + timedelta(days=1)
+        end_date_inclusive = request.end_date + timedelta(days=1) if request.end_date else utcnow() + timedelta(days=1)
         total_records = self._estimate_total_records(request, end_date_inclusive)
         
         # Check limits

@@ -135,6 +135,17 @@ Restart=always
 RestartSec=10
 StandardOutput=journal
 StandardError=journal
+# Hardening: the app only needs to write inside its own directory
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=${APP_DIR}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -171,6 +182,11 @@ WorkingDirectory=${APP_DIR}
 ExecStart=${APP_DIR}/scripts/backup_db.sh
 Nice=10
 IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=${APP_DIR} -${HOME}/backups
 EOF
 
 cat > "$TMP/agora-webhooks-backup.timer" <<EOF
@@ -186,6 +202,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+mkdir -p "$HOME/backups/agora-webhooks"
 for unit in agora-webhooks.service agora-webhooks-monitor.service agora-webhooks-backup.service agora-webhooks-backup.timer; do
     install_file "$TMP/$unit" "/etc/systemd/system/$unit"
 done

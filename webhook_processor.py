@@ -3,12 +3,12 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Dict, Any, Set
-from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_
+from typing import Dict, Any
+from sqlalchemy import and_, func
 from database import SessionLocal, WebhookEvent, ChannelSession, ChannelMetrics, UserMetrics, RoleEvent
 from models import WebhookRequest
 from mappings import log_unknown_values
+from timeutil import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -21,43 +21,16 @@ class WebhookProcessor:
         # Webhooks run in a threadpool; the in-memory channel epoch cache and the
         # session-matching logic assume one event at a time, so serialize them.
         self._lock = threading.Lock()
-        # In-memory cache to track recent noticeIds (max 10 entries)
-        self.recent_notice_ids: Set[str] = set()
-        self.max_cache_size = 10
         # In-memory cache to track active channel sessions
         self.active_channel_sessions: Dict[str, str] = {}  # {app_id:channel_name -> channel_session_id}
     
     def _is_duplicate_webhook(self, notice_id: str) -> bool:
-        """Check if this notice_id has been seen recently (in-memory + database check)"""
-        logger.info(f"Checking for duplicate notice_id: {notice_id}")
-        logger.info(f"Current cache: {list(self.recent_notice_ids)}")
-        
-        # First check in-memory cache
-        if notice_id in self.recent_notice_ids:
-            logger.warning(f"DUPLICATE WEBHOOK DETECTED in cache for notice_id: {notice_id}")
-            return True
-        
-        # Also check database for existing notice_id
-        existing_event = self.db.query(WebhookEvent).filter(WebhookEvent.notice_id == notice_id).first()
-        if existing_event:
-            logger.warning(f"DUPLICATE WEBHOOK DETECTED in database for notice_id: {notice_id}")
-            return True
-        
-        logger.info(f"Notice_id {notice_id} is unique")
-        return False
-    
-    def _add_to_cache(self, notice_id: str):
-        """Add notice_id to cache, maintaining max size"""
-        # If cache is full, remove the oldest entry (FIFO)
-        if len(self.recent_notice_ids) >= self.max_cache_size:
-            # Convert set to list to remove first element
-            notice_ids_list = list(self.recent_notice_ids)
-            self.recent_notice_ids.remove(notice_ids_list[0])
-        
-        # Add new notice_id
-        self.recent_notice_ids.add(notice_id)
-        logger.debug(f"Added notice_id {notice_id} to cache. Cache size: {len(self.recent_notice_ids)}")
-    
+        """True if this noticeId was already stored (NCS delivers each event several times)."""
+        exists = self.db.query(WebhookEvent.id).filter(WebhookEvent.notice_id == notice_id).first() is not None
+        if exists:
+            logger.debug(f"Duplicate webhook notice_id: {notice_id}")
+        return exists
+
     def _get_or_create_channel_session_id(self, app_id: str, channel_name: str) -> str:
         """Get or create a channel session ID for the given app_id and channel_name"""
         session_key = f"{app_id}:{channel_name}"
@@ -190,7 +163,7 @@ class WebhookProcessor:
                 # This handles cases where the timestamp approach doesn't work
                 try:
                     destroy_sid = json.loads(destroy_at_same_time.raw_payload).get('sid')
-                    user_sid = json.loads(webhook_data.raw_payload).get('sid')
+                    user_sid = webhook_data.sid
                     if destroy_sid and user_sid and destroy_sid == user_sid:
                         # Find the channel create event that was destroyed at this timestamp
                         create_before_destroy = self.db.query(WebhookEvent).filter(
@@ -393,11 +366,10 @@ class WebhookProcessor:
                 for session in provisional_sessions:
                     old_session_id = session.channel_session_id
                     session.channel_session_id = correct_session_id
-                    session.updated_at = datetime.utcnow()
+                    session.updated_at = utcnow()
                     logger.info(f"Merged provisional session {session.id} (UID {session.uid}) from {old_session_id} to {correct_session_id}")
                 
-                self.db.commit()
-                logger.info(f"Successfully merged {len(provisional_sessions)} provisional sessions")
+                logger.info(f"Merged {len(provisional_sessions)} provisional sessions")
                 
                 # Also update RoleEvent records that have provisional session IDs
                 # Find role events with provisional session IDs that match this channel/epoch
@@ -419,14 +391,15 @@ class WebhookProcessor:
                         logger.info(f"Merged role event {role_event.id} (UID {role_event.uid}) from {old_role_session_id} to {correct_session_id}")
                 
                 if updated_role_events > 0:
-                    self.db.commit()
-                    logger.info(f"Successfully merged {updated_role_events} provisional role events")
+                    logger.info(f"Merged {updated_role_events} provisional role events")
             else:
                 logger.debug(f"No provisional sessions found for epoch {create_event_ts} in channel {channel_name}")
                 
         except Exception as e:
+            # Let process_webhook roll back the whole event (a partial rollback here
+            # used to discard earlier work of the same webhook and then carry on).
             logger.error(f"Error merging provisional sessions for {app_id}/{channel_name}: {e}")
-            self.db.rollback()
+            raise
 
     def _process_event_by_type(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Process webhook event based on its type"""
@@ -449,7 +422,7 @@ class WebhookProcessor:
         }
         
         event_name = event_names.get(event_type, f"Unknown Event {event_type}")
-        logger.info(f"Processing {event_name} for user {uid} in channel {webhook_data.payload.channelName}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
+        logger.debug(f"Processing {event_name} for user {uid} in channel {webhook_data.payload.channelName}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
         
         # Handle user events that require uid and clientSeq
         if uid is not None and client_seq is not None:
@@ -471,10 +444,8 @@ class WebhookProcessor:
     def get_cache_stats(self) -> Dict[str, Any]:
         """Get cache statistics for debugging"""
         return {
-            "cache_size": len(self.recent_notice_ids),
-            "max_cache_size": self.max_cache_size,
-            "recent_notice_ids": list(self.recent_notice_ids),
-            "active_channel_sessions": self.active_channel_sessions
+            "active_channel_sessions": len(self.active_channel_sessions),
+            "active_channel_session_ids": dict(list(self.active_channel_sessions.items())[-50:])
         }
 
     def process_webhook(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str):
@@ -490,15 +461,10 @@ class WebhookProcessor:
     def _process_webhook_locked(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str):
         """Process a webhook event and update relevant tables for the specific App ID"""
         try:
-            logger.info(f"Processing webhook for App ID: {app_id}, Event Type: {webhook_data.eventType}, Notice ID: {webhook_data.noticeId}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
+            logger.debug(f"Processing webhook for App ID: {app_id}, Event Type: {webhook_data.eventType}, Notice ID: {webhook_data.noticeId}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
             
-            # Check for duplicates using in-memory cache
             if self._is_duplicate_webhook(webhook_data.noticeId):
-                logger.info(f"Skipping duplicate webhook for notice_id: {webhook_data.noticeId}")
-                return  # Exit early for duplicates
-            
-            # Add to cache to prevent future duplicates
-            self._add_to_cache(webhook_data.noticeId)
+                return
             
             # Handle channel session lifecycle
             channel_session_id = self._get_channel_session_id_for_event(app_id, webhook_data)
@@ -521,7 +487,7 @@ class WebhookProcessor:
             self._update_metrics(app_id, webhook_data, channel_session_id)
             
             self.db.commit()
-            logger.info(f"Successfully processed webhook for App ID: {app_id}, Event Type: {webhook_data.eventType}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
+            logger.debug(f"Successfully processed webhook for App ID: {app_id}, Event Type: {webhook_data.eventType}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
             
         except Exception as e:
             self.db.rollback()
@@ -566,6 +532,21 @@ class WebhookProcessor:
             ChannelSession.leave_time.is_(None)
         ).first()
         
+        if not existing_session:
+            # Out-of-order delivery: the leave may already have closed (or created) the
+            # session this join belongs to. Don't open a phantom "Active" session for it.
+            closed = self.db.query(ChannelSession).filter(
+                ChannelSession.app_id == app_id,
+                ChannelSession.channel_name == channel_name,
+                ChannelSession.uid == uid,
+                ChannelSession.leave_time.isnot(None),
+                ChannelSession.join_time <= join_time + timedelta(seconds=2),
+                ChannelSession.leave_time >= join_time
+            ).order_by(ChannelSession.join_time.desc()).first()
+            if closed:
+                logger.info(f"Ignoring late join for user {uid} in {channel_name}: already covered by closed session {closed.id}")
+                return
+
         if existing_session:
             # Check if this is an out-of-order event using clientSeq
             # If clientSeq <= lastClientSeq, ignore (duplicate/old event)
@@ -579,14 +560,14 @@ class WebhookProcessor:
                 existing_session.join_time = join_time
                 if webhook_data.payload.account:
                     existing_session.account = webhook_data.payload.account
-                existing_session.updated_at = datetime.utcnow()
+                existing_session.updated_at = utcnow()
                 logger.info(f"Updated existing session with earlier join time for user {uid}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
             else:
                 # Update existing session join time (reconnection)
                 existing_session.join_time = join_time
                 if webhook_data.payload.account:
                     existing_session.account = webhook_data.payload.account
-                existing_session.updated_at = datetime.utcnow()
+                existing_session.updated_at = utcnow()
                 logger.info(f"Updated existing session join time for user {uid}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
         else:
             # Determine initial role based on event type
@@ -667,7 +648,7 @@ class WebhookProcessor:
                 logger.info(f"Applied {len(pending_role_events)} pending role change(s) to new session for user {uid}: final is_host={session.is_host}, total role_switches={session.role_switches}")
         if existing_session:
             existing_session.last_client_seq = client_seq
-            existing_session.updated_at = datetime.utcnow()
+            existing_session.updated_at = utcnow()
     
     def _handle_user_leave(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Handle user leave event - close existing session with out-of-order handling"""
@@ -697,14 +678,28 @@ class WebhookProcessor:
             
             session.leave_time = leave_time
             session.duration_seconds = int((leave_time - session.join_time).total_seconds())
+            if webhook_data.payload.clientSeq is not None:
+                session.last_client_seq = webhook_data.payload.clientSeq
             # Update reason from leave event
             session.reason = webhook_data.payload.reason
             # Update account if provided
             if webhook_data.payload.account:
                 session.account = webhook_data.payload.account
-            session.updated_at = datetime.utcnow()
+            session.updated_at = utcnow()
             logger.info(f"Closed session for user {uid} with duration {session.duration_seconds} seconds, reason: {session.reason}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}")
         else:
+            # A second leave for a session that is already closed (same leave time) is a
+            # repeat delivery with a new noticeId: don't create another session for it.
+            already_closed = self.db.query(ChannelSession.id).filter(
+                ChannelSession.app_id == app_id,
+                ChannelSession.channel_name == channel_name,
+                ChannelSession.uid == uid,
+                ChannelSession.leave_time >= leave_time - timedelta(seconds=1),
+                ChannelSession.leave_time <= leave_time + timedelta(seconds=1)
+            ).first()
+            if already_closed:
+                logger.info(f"Ignoring repeated leave for user {uid} in {channel_name}")
+                return
             # Create a session with duration from webhook payload if available
             if webhook_data.payload.duration:
                 join_time = leave_time - timedelta(seconds=webhook_data.payload.duration)
@@ -733,7 +728,8 @@ class WebhookProcessor:
                     account=webhook_data.payload.account,
                     is_host=is_host,
                     communication_mode=communication_mode,
-                    role_switches=0
+                    role_switches=0,
+                    last_client_seq=webhook_data.payload.clientSeq
                 )
                 self.db.add(session)
                 logger.info(f"Created session from leave event for user {uid} with duration {webhook_data.payload.duration} seconds, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}, Role: {'Host' if is_host else 'Audience'}, Mode: {'RTC' if communication_mode == 1 else 'ILS'}")
@@ -798,7 +794,7 @@ class WebhookProcessor:
             # Role switches preserve the existing communication_mode (don't change it)
             # active_session.communication_mode remains unchanged
             active_session.role_switches += 1
-            active_session.updated_at = datetime.utcnow()
+            active_session.updated_at = utcnow()
             logger.info(f"Updated role for user {uid}: is_host={is_host}, communication_mode={active_session.communication_mode} (preserved), role_switches={active_session.role_switches}")
         else:
             logger.warning(f"No active session found for role change event for user {uid} in channel {channel_name} (session may not exist yet - will be applied when session is created)")
@@ -852,14 +848,14 @@ class WebhookProcessor:
             ChannelSession.join_time < date + timedelta(days=1)
         ).all()
         
-        # Also get webhook events for this channel session/date to count total activity
-        webhook_events = self.db.query(WebhookEvent).filter(
+        # Count (rather than load) this channel session's webhook events for the day
+        day_events = self.db.query(WebhookEvent).filter(
             WebhookEvent.app_id == app_id,
             WebhookEvent.channel_name == channel_name,
             WebhookEvent.channel_session_id == channel_session_id,
             WebhookEvent.ts >= int(date.timestamp()),
             WebhookEvent.ts < int((date + timedelta(days=1)).timestamp())
-        ).all()
+        )
         
         # Calculate metrics
         total_minutes = sum(s.duration_seconds or 0 for s in sessions) / 60.0
@@ -897,9 +893,12 @@ class WebhookProcessor:
             last_activity = datetime.fromtimestamp(last_events.ts)
         
         # If no sessions but we have webhook events, count the events as activity
-        if total_users == 0 and len(webhook_events) > 0:
-            total_users = len(webhook_events)
-            unique_users = len(set(e.uid for e in webhook_events if e.uid > 0))
+        if total_users == 0:
+            event_count = day_events.with_entities(func.count(WebhookEvent.id)).scalar() or 0
+            if event_count > 0:
+                total_users = event_count
+                unique_users = day_events.filter(WebhookEvent.uid > 0).with_entities(
+                    func.count(func.distinct(WebhookEvent.uid))).scalar() or 0
         
         if not metrics:
             # Create new metrics record
@@ -928,7 +927,7 @@ class WebhookProcessor:
             if last_activity and (not metrics.last_activity or last_activity > metrics.last_activity):
                 metrics.last_activity = last_activity
             
-            metrics.updated_at = datetime.utcnow()
+            metrics.updated_at = utcnow()
     
     def _update_user_metrics(self, app_id: str, uid: int, channel_name: str, date: datetime, channel_session_id: str = None):
         """Update or create user metrics for a specific date and channel session"""
@@ -986,7 +985,7 @@ class WebhookProcessor:
             
             metrics.total_minutes = sum(s.duration_seconds or 0 for s in all_sessions) / 60.0
             metrics.session_count = len(all_sessions)
-            metrics.updated_at = datetime.utcnow()
+            metrics.updated_at = utcnow()
     
     def close(self):
         """Kept for compatibility; sessions are closed after each webhook."""

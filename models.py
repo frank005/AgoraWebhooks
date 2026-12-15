@@ -119,12 +119,7 @@ class ExportRequest(BaseModel):
                 except ValueError:
                     raise ValueError(f"Invalid date format: {v}")
         return v
-    
-    class Config:
-        # Allow datetime strings to be parsed automatically
-        json_encoders = {
-            datetime: lambda v: v.isoformat()
-        }
+
 
 class ExportResponse(BaseModel):
     """Response model for export data"""
@@ -234,12 +229,7 @@ class MinutesAnalyticsRequest(BaseModel):
                 except ValueError:
                     raise ValueError(f"Invalid date format: {v}")
         return v
-    
-    class Config:
-        # Allow datetime strings to be parsed automatically
-        json_encoders = {
-            datetime: lambda v: v.isoformat()
-        }
+
 
 class MinutesAnalyticsResponse(BaseModel):
     """Response model for minutes analytics"""

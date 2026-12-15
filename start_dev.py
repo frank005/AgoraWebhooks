@@ -35,17 +35,7 @@ def main():
     env_file = Path(".env")
     if not env_file.exists():
         print("📝 Creating .env file for development...")
-        env_content = """# Development Configuration
-DATABASE_URL=sqlite:///./agora_webhooks.db
-HOST=127.0.0.1
-PORT=8000
-SSL_CERT_PATH=
-SSL_KEY_PATH=
-LOG_LEVEL=DEBUG
-LOG_FILE=agora_webhooks.log
-MAX_WORKERS=2
-"""
-        env_file.write_text(env_content)
+        env_file.write_text(Path("env.example").read_text())
         print("✅ Created .env file")
     else:
         print("✅ .env file already exists")
@@ -68,9 +58,11 @@ MAX_WORKERS=2
     
     # Start the server
     print("🚀 Starting development server...")
-    print("   Server will be available at: http://127.0.0.1:8000")
-    print("   Web interface: http://127.0.0.1:8000/")
-    print("   Health check: http://127.0.0.1:8000/health")
+    from config import Config
+    port = Config.PORT
+    print(f"   Server will be available at: http://127.0.0.1:{port}")
+    print(f"   Web interface: http://127.0.0.1:{port}/")
+    print(f"   Health check: http://127.0.0.1:{port}/health")
     print("   Press Ctrl+C to stop")
     print("-" * 50)
     
@@ -81,7 +73,7 @@ MAX_WORKERS=2
         uvicorn.run(
             "main:app",
             host="127.0.0.1",
-            port=8000,
+            port=port,
             reload=True,
             log_level="info"
         )

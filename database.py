@@ -1,7 +1,7 @@
 from sqlalchemy import create_engine, event, Column, Integer, String, DateTime, Float, Text, Index, Boolean
 from sqlalchemy.orm import sessionmaker, declarative_base
-from datetime import datetime
 from config import Config
+from timeutil import utcnow
 
 # Database setup
 _is_sqlite = Config.DATABASE_URL.startswith("sqlite")
@@ -49,7 +49,7 @@ class WebhookEvent(Base):
     channel_session_id = Column(String(100), nullable=True, index=True)
     
     # Metadata
-    received_at = Column(DateTime, default=datetime.utcnow, index=True)
+    received_at = Column(DateTime, default=utcnow, index=True)
     raw_payload = Column(Text)  # Store original JSON payload
     
     # Indexes for performance
@@ -99,8 +99,8 @@ class ChannelSession(Base):
     session_quality_score = Column(Float, nullable=True)  # Calculated quality score
     
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Indexes
     __table_args__ = (
@@ -128,8 +128,8 @@ class ChannelMetrics(Base):
     last_activity = Column(DateTime, nullable=True)
     
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Unique constraint
     __table_args__ = (
@@ -166,8 +166,8 @@ class UserMetrics(Base):
     failed_calls = Column(Integer, default=0)  # sessions < 5 seconds
     
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Unique constraint
     __table_args__ = (
@@ -204,8 +204,8 @@ class UserAnalytics(Base):
     conversational_ai_minutes = Column(Float, default=0.0)
     
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Unique constraint
     __table_args__ = (
@@ -225,7 +225,7 @@ class RoleEvent(Base):
     new_role = Column(Integer, nullable=False)  # 111=broadcaster, 112=audience
     
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     
     # Indexes
     __table_args__ = (
@@ -258,8 +258,8 @@ class QualityMetrics(Base):
     first_media_time = Column(DateTime, nullable=True)
     
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     
     # Unique constraint (SQLite index names are global, so this must differ from channel_metrics')
     __table_args__ = (
@@ -267,8 +267,38 @@ class QualityMetrics(Base):
     )
 
 def create_tables():
-    """Create all database tables"""
+    """Create missing tables, then add any model columns missing from existing tables."""
     Base.metadata.create_all(bind=engine)
+    _add_missing_columns()
+
+
+def _add_missing_columns():
+    """create_all() never alters existing tables, so a column added to a model would be
+    missing from an older database. Add such columns (nullable or with a scalar default)."""
+    import logging
+    from sqlalchemy import inspect, text
+    log = logging.getLogger(__name__)
+    inspector = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            existing = {c["name"] for c in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in existing:
+                    continue
+                col_type = column.type.compile(dialect=engine.dialect)
+                default_sql = ""
+                if column.default is not None and column.default.is_scalar:
+                    value = column.default.arg
+                    if isinstance(value, bool):
+                        value = int(value)
+                    default_sql = f" DEFAULT {value!r}" if isinstance(value, str) else f" DEFAULT {value}"
+                elif not column.nullable:
+                    log.warning(f"Cannot auto-add NOT NULL column {table.name}.{column.name} without a default")
+                    continue
+                conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {col_type}{default_sql}'))
+                log.info(f"Added missing column {table.name}.{column.name} ({col_type}{default_sql})")
 
 def get_db():
     """Dependency to get database session"""

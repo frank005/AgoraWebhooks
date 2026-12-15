@@ -26,7 +26,7 @@ sudo apt update
 
 # Install Python and required packages
 print_status "Installing Python 3.12 and required packages..."
-sudo apt install -y python3.12 python3.12-venv python3.12-dev python3-pip
+sudo apt install -y python3.12 python3.12-venv python3.12-dev python3-pip sqlite3
 
 # Install additional packages for production
 print_status "Installing additional packages..."
@@ -45,25 +45,7 @@ pip install -r requirements.txt
 # Create .env file if it doesn't exist
 if [ ! -f .env ]; then
     print_status "Creating .env file..."
-    cat > .env << EOF
-# Database Configuration
-DATABASE_URL=sqlite:///./agora_webhooks.db
-
-# Server Configuration
-HOST=0.0.0.0
-PORT=8000
-SSL_CERT_PATH=
-SSL_KEY_PATH=
-
-# Security (no authentication required)
-
-# Logging
-LOG_LEVEL=INFO
-LOG_FILE=agora_webhooks.log
-
-# Background Processing
-MAX_WORKERS=4
-EOF
+    cp env.example .env
 fi
 
 # Initialize database

@@ -8,10 +8,9 @@ class Config:
     DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./agora_webhooks.db")
     
     # Server Configuration
-    HOST = os.getenv("HOST", "0.0.0.0")
-    PORT = int(os.getenv("PORT", "443"))
-    SSL_CERT_PATH = os.getenv("SSL_CERT_PATH")
-    SSL_KEY_PATH = os.getenv("SSL_KEY_PATH")
+    # nginx terminates TLS and proxies to this address
+    HOST = os.getenv("HOST", "127.0.0.1")
+    PORT = int(os.getenv("PORT", "8080"))
     
     # Security
     # Agora NCS signature verification. NCS_SECRET applies to every App ID;
@@ -34,6 +33,5 @@ class Config:
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     LOG_FILE = os.getenv("LOG_FILE", "agora_webhooks.log")
-    
-    # Background Processing
-    MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
+    LOG_MAX_MB = int(os.getenv("LOG_MAX_MB", "20"))
+    LOG_BACKUP_COUNT = int(os.getenv("LOG_BACKUP_COUNT", "5"))

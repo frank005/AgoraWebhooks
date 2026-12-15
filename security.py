@@ -2,19 +2,11 @@
 Security configuration and utilities for Agora Webhooks Server
 """
 
-import hashlib
-import hmac
-import time
-from typing import Optional, Dict, Any
-from datetime import datetime, timedelta
+from typing import Dict, Any
+from datetime import datetime
 
 class SecurityConfig:
     """Security configuration settings"""
-    
-    # Rate limiting settings
-    WEBHOOK_RATE_LIMIT = 1000  # requests per minute
-    API_RATE_LIMIT = 100       # requests per minute
-    EXPORT_RATE_LIMIT = 10     # exports per minute
     
     # Export limits
     MAX_EXPORT_RECORDS = 100000
@@ -25,63 +17,14 @@ class SecurityConfig:
     SECURITY_HEADERS = {
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
-        "X-XSS-Protection": "1; mode=block",
         "Referrer-Policy": "strict-origin-when-cross-origin",
         "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; connect-src 'self' https://cdn.jsdelivr.net;",
         "Strict-Transport-Security": "max-age=31536000; includeSubDomains"
     }
     
-    # CORS settings (for production)
-    ALLOWED_ORIGINS = [
-        "https://your-domain.com",
-        "https://www.your-domain.com"
-    ]
-    
     # Webhook validation
     WEBHOOK_TIMEOUT = 30  # seconds
     MAX_PAYLOAD_SIZE = 1024 * 1024  # 1MB
-
-class RateLimiter:
-    """Simple in-memory rate limiter (use Redis in production)"""
-    
-    def __init__(self):
-        self.storage: Dict[str, list] = {}
-    
-    def is_allowed(self, key: str, max_requests: int, window_seconds: int) -> bool:
-        """Check if request is allowed based on rate limit"""
-        current_time = time.time()
-        cutoff_time = current_time - window_seconds
-        
-        # Clean old entries
-        if key in self.storage:
-            self.storage[key] = [
-                timestamp for timestamp in self.storage[key]
-                if timestamp > cutoff_time
-            ]
-        else:
-            self.storage[key] = []
-        
-        # Check if under limit
-        if len(self.storage[key]) >= max_requests:
-            return False
-        
-        # Add current request
-        self.storage[key].append(current_time)
-        return True
-    
-    def get_remaining_requests(self, key: str, max_requests: int, window_seconds: int) -> int:
-        """Get remaining requests in current window"""
-        current_time = time.time()
-        cutoff_time = current_time - window_seconds
-        
-        if key in self.storage:
-            self.storage[key] = [
-                timestamp for timestamp in self.storage[key]
-                if timestamp > cutoff_time
-            ]
-            return max(0, max_requests - len(self.storage[key]))
-        
-        return max_requests
 
 class WebhookValidator:
     """Webhook payload validation and security checks"""
@@ -153,16 +96,3 @@ class ExportSecurity:
             'warnings': warnings,
             'sanitized_data': request_data
         }
-
-# Global rate limiter instance
-rate_limiter = RateLimiter()
-
-def get_rate_limit_headers(key: str, max_requests: int, window_seconds: int) -> Dict[str, str]:
-    """Get rate limit headers for response"""
-    remaining = rate_limiter.get_remaining_requests(key, max_requests, window_seconds)
-    
-    return {
-        "X-RateLimit-Limit": str(max_requests),
-        "X-RateLimit-Remaining": str(remaining),
-        "X-RateLimit-Reset": str(int(time.time() + window_seconds))
-    }
