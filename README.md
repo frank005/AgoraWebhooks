@@ -34,10 +34,10 @@ A comprehensive Python-based webhook server for receiving and processing Agora v
 
 ### Production Ready
 - **TLS via nginx**: nginx terminates HTTPS (Let's Encrypt) and proxies to the app on `127.0.0.1:8080`
-- **Systemd Integration**: Hardened service unit, health monitor and nightly backup timer
+- **Systemd Integration**: Hardened service unit, health monitor and an optional nightly backup timer
 - **Health Monitoring**: `/health` endpoint plus `monitor_service.sh` (restarts a hung service)
 - **Logging**: Rotating log file (20 MB x 5 by default) plus the systemd journal
-- **Backups**: Online SQLite backups with integrity check and retention
+- **Backups (optional, off by default)**: Online SQLite backups with integrity check and retention
 
 ## 🏗️ Architecture
 
@@ -114,7 +114,7 @@ Run the deployment script on your Ubuntu 24.04 server:
 The script is safe to re-run. It:
 - Installs missing packages (no full system upgrade)
 - Creates the venv and `.env` only if they don't exist (`--force` regenerates `.env` and the nginx site, keeping backups)
-- Writes the systemd units (service, monitor, nightly backup timer), backing up any it changes
+- Writes the systemd units (service, monitor, nightly backup timer), backing up any it changes; the backup timer is only enabled with `ENABLE_BACKUPS=1 ./deploy.sh`
 - Creates the nginx site only if none exists (an existing site, e.g. one that also proxies other apps, is left alone)
 - Configures the firewall (ports 22, 80, 443) and optionally runs certbot
 - Restarts the service and checks `/health`
@@ -478,7 +478,7 @@ curl https://your-domain.com/debug/cache
 - **Dashboard login (optional, off)**: set `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD` to require HTTP Basic auth
 - **Output escaping**: all webhook-sourced text (channel names, accounts, ...) is HTML-escaped in the dashboard
 - **Other Agora products**: webhooks for products other than RTC channel events are acknowledged with 200 and skipped
-- **Backups**: `scripts/backup_db.sh` runs nightly via `agora-webhooks-backup.timer` (7 days kept in `~/backups/agora-webhooks`, optional S3 copy with `BACKUP_S3_URI`)
+- **Backups (off by default)**: with `ENABLE_BACKUPS=1 ./deploy.sh`, `scripts/backup_db.sh` runs nightly via `agora-webhooks-backup.timer` (7 days kept in `~/backups/agora-webhooks`, optional S3 copy with `BACKUP_S3_URI`)
 - **Firewall**: UFW allows only SSH, 80 and 443
 
 ## 🛠️ Troubleshooting

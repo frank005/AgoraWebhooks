@@ -202,7 +202,7 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-mkdir -p "$HOME/backups/agora-webhooks"
+[ "${ENABLE_BACKUPS:-0}" = "1" ] && mkdir -p "$HOME/backups/agora-webhooks"
 for unit in agora-webhooks.service agora-webhooks-monitor.service agora-webhooks-backup.service agora-webhooks-backup.timer; do
     install_file "$TMP/$unit" "/etc/systemd/system/$unit"
 done
@@ -263,7 +263,13 @@ rm -rf "$TMP"
 venv/bin/python -c "from database import create_tables; create_tables()"
 chmod +x monitor_service.sh scripts/backup_db.sh start_service.sh
 sudo systemctl enable agora-webhooks agora-webhooks-monitor >/dev/null
-sudo systemctl enable --now agora-webhooks-backup.timer >/dev/null
+if [ "${ENABLE_BACKUPS:-0}" = "1" ]; then
+    sudo systemctl enable --now agora-webhooks-backup.timer >/dev/null
+    log_info "Nightly backup timer enabled"
+else
+    sudo systemctl disable --now agora-webhooks-backup.timer >/dev/null 2>&1 || true
+    log_info "Nightly backups are off (set ENABLE_BACKUPS=1 to turn them on)"
+fi
 sudo systemctl restart agora-webhooks
 sudo systemctl restart agora-webhooks-monitor
 
