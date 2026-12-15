@@ -110,3 +110,7 @@ TEMP_*.md
 
 # Archive folder - contains old/unused files
 archive/
+
+# SQLite WAL side files
+*.db-wal
+*.db-shm

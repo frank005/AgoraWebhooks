@@ -1,11 +1,27 @@
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Float, Text, Index, Boolean
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, event, Column, Integer, String, DateTime, Float, Text, Index, Boolean
+from sqlalchemy.orm import sessionmaker, declarative_base
 from datetime import datetime
 from config import Config
 
 # Database setup
-engine = create_engine(Config.DATABASE_URL, echo=False)
+_is_sqlite = Config.DATABASE_URL.startswith("sqlite")
+engine = create_engine(
+    Config.DATABASE_URL,
+    echo=False,
+    # Sessions are used from FastAPI's threadpool, so allow cross-thread use.
+    connect_args={"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
+)
+
+if _is_sqlite:
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection, connection_record):
+        """WAL lets dashboard reads run while webhooks are being written
+        (the default rollback journal makes every long read block writes)."""
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.close()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -245,9 +261,9 @@ class QualityMetrics(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
-    # Unique constraint
+    # Unique constraint (SQLite index names are global, so this must differ from channel_metrics')
     __table_args__ = (
-        Index('idx_app_channel_session_date', 'app_id', 'channel_name', 'channel_session_id', 'date', unique=True),
+        Index('idx_quality_app_channel_session_date', 'app_id', 'channel_name', 'channel_session_id', 'date', unique=True),
     )
 
 def create_tables():

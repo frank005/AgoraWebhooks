@@ -857,6 +857,31 @@
     </div>
 
     <script>
+        // Escape any server- or URL-supplied value before putting it into HTML.
+        // Channel names, accounts etc. arrive via unauthenticated webhooks.
+        function esc(value) {
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // The server stores UTC timestamps without a timezone suffix; without
+        // this, browsers would read them as local time.
+        function parseServerDate(value) {
+            if (!value) return null;
+            if (typeof value === 'string' && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(value)) {
+                return new Date(value + 'Z');
+            }
+            return new Date(value);
+        }
+
+        // Fallback copy of mappings.py PLATFORM_MAPPING (used until /api/mappings/platforms loads)
+        const DEFAULT_PLATFORM_MAP = {"0": "Other", "1": "Android", "2": "iOS", "5": "Windows", "6": "Linux", "7": "Web", "8": "macOS"};
+
         let currentAppId = '';
         let currentPage = 1;
         let paginationData = null;
@@ -1027,21 +1052,21 @@
             };
             
             if (filterDate) {
-                filters.push(`Date: ${filterDate}`);
+                filters.push(`Date: ${esc(filterDate)}`);
             }
             if (filterPlatform) {
-                filters.push(`Platform: ${filterPlatform}`);
+                filters.push(`Platform: ${esc(filterPlatform)}`);
             }
             if (filterClientType) {
                 if (filterClientType === '-1') {
                     filters.push(`Client Type: NULL`);
                 } else {
                     const clientTypeName = clientTypeNames[parseInt(filterClientType)] || filterClientType;
-                    filters.push(`Client Type: ${clientTypeName}`);
+                    filters.push(`Client Type: ${esc(clientTypeName)}`);
                 }
             }
             if (filterRole) {
-                filters.push(`Role: ${filterRole}`);
+                filters.push(`Role: ${esc(filterRole)}`);
             }
             
             filterHTML += filters.join(' | ');
@@ -1088,8 +1113,8 @@
                     const flags = generateChannelFlags(channel.client_types || []);
                     
                     return `
-                    <div class="channel-card" onclick="loadChannelDetails('${channel.channel_name}', '${channel.channel_session_id || ''}')">
-                        <div class="channel-name" data-full-name="${channel.display_name}" title="${channel.display_name}">${channel.display_name}</div>
+                    <div class="channel-card" tabindex="0" role="button" data-channel="${esc(channel.channel_name)}" data-session="${esc(channel.channel_session_id || '')}">
+                        <div class="channel-name" data-full-name="${esc(channel.display_name)}" title="${esc(channel.display_name)}">${esc(channel.display_name)}</div>
                         <div class="channel-stats">
                             <div class="stat">
                                 <div class="stat-value">${channel.total_minutes.toFixed(1)}</div>
@@ -1103,11 +1128,11 @@
                         ${flags}
                         <div style="font-size: 0.9rem; color: #666; margin-top: 10px;">
                             ${channel.first_activity && channel.last_activity ? 
-                                `${new Date(channel.first_activity).toLocaleString()} - ${new Date(channel.last_activity).toLocaleString()}` :
+                                `${parseServerDate(channel.first_activity).toLocaleString()} - ${parseServerDate(channel.last_activity).toLocaleString()}` :
                                 channel.first_activity ? 
-                                    `Started: ${new Date(channel.first_activity).toLocaleString()}` :
+                                    `Started: ${parseServerDate(channel.first_activity).toLocaleString()}` :
                                     channel.last_activity ? 
-                                        `Ended: ${new Date(channel.last_activity).toLocaleString()}` :
+                                        `Ended: ${parseServerDate(channel.last_activity).toLocaleString()}` :
                                         'No activity data'
                             }
                         </div>
@@ -1115,6 +1140,11 @@
                 `;
                 }).join('');
                 grid.innerHTML = channelHTML;
+                grid.querySelectorAll('.channel-card').forEach(card => {
+                    const open = () => loadChannelDetails(card.dataset.channel, card.dataset.session);
+                    card.addEventListener('click', open);
+                    card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+                });
             }
             
             showResults();
@@ -1192,7 +1222,7 @@
                 }
                 // Fallback to client type name if no flag mapping exists
                 const clientTypeName = clientTypeNames[clientType] || `Type ${clientType}`;
-                return `<span class="channel-flag" style="background: linear-gradient(135deg, #6c757d 0%, #5a6268 100%);">${clientTypeName}</span>`;
+                return `<span class="channel-flag" style="background: linear-gradient(135deg, #6c757d 0%, #5a6268 100%);">${esc(clientTypeName)}</span>`;
             }).join('');
             
             return `<div class="channel-flags">${flags}</div>`;
@@ -1402,11 +1432,11 @@
             // Add analytics buttons
             const analyticsButtons = `
                 <div style="margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap;">
-                    <button class="btn analytics-btn" data-action="role" data-channel="${data.channel_name}" style="background: linear-gradient(135deg, #28a745, #20c997);">👥 Role Analytics
+                    <button class="btn analytics-btn" data-action="role" data-channel="${esc(data.channel_name)}" style="background: linear-gradient(135deg, #28a745, #20c997);">👥 Role Analytics
                     </button>
-                    <button class="btn analytics-btn" data-action="quality" data-channel="${data.channel_name}" style="background: linear-gradient(135deg, #fd7e14, #e83e8c);">📊 Quality Metrics
+                    <button class="btn analytics-btn" data-action="quality" data-channel="${esc(data.channel_name)}" style="background: linear-gradient(135deg, #fd7e14, #e83e8c);">📊 Quality Metrics
                     </button>
-                    <button class="btn analytics-btn" data-action="multi-user" data-channel="${data.channel_name}" style="background: linear-gradient(135deg, #6f42c1, #20c997);">👥👥 Multi-User View
+                    <button class="btn analytics-btn" data-action="multi-user" data-channel="${esc(data.channel_name)}" style="background: linear-gradient(135deg, #6f42c1, #20c997);">👥👥 Multi-User View
                     </button>
                 </div>
             `;
@@ -1560,9 +1590,9 @@
                                 
                                 // Show raw numeric values
                                 const platformDisplay = session.platform !== null && session.platform !== undefined ? 
-                                    `${platformName} <span style="color: #999; font-size: 0.85em;">(${session.platform})</span>` : 'N/A';
+                                    `${esc(platformName)} <span style="color: #999; font-size: 0.85em;">(${esc(session.platform)})</span>` : 'N/A';
                                 const productDisplay = session.product_id !== null && session.product_id !== undefined ? 
-                                    `${productName} <span style="color: #999; font-size: 0.85em;">(${session.product_id})</span>` : 'N/A';
+                                    `${esc(productName)} <span style="color: #999; font-size: 0.85em;">(${esc(session.product_id)})</span>` : 'N/A';
                                 
                                 // Handle account display with truncation
                                 const accountValue = session.account || '';
@@ -1574,22 +1604,22 @@
                                 return `
                                 <tr>
                                     <td style="text-align: center; padding: 4px;">
-                                        <button class="btn" onclick="showUserAnalytics(${session.uid})" style="padding: 2px 6px; font-size: 0.7rem; background: linear-gradient(135deg, #6f42c1, #e83e8c);" title=\"View Analytics\">
+                                        <button class="btn" onclick="showUserAnalytics(${Number(session.uid)})" style="padding: 2px 6px; font-size: 0.7rem; background: linear-gradient(135deg, #6f42c1, #e83e8c);" title=\"View Analytics\">
                                             📊
                                         </button>
                                     </td>
                                     <td>
                                         ${roleIndicator}
-                                        ${session.uid}
+                                        ${esc(session.uid)}
                                     </td>
-                                    <td class="account-cell" data-full-account="${accountValue}" title="${accountValue}">
-                                        ${accountDisplay}
+                                    <td class="account-cell" data-full-account="${esc(accountValue)}" title="${esc(accountValue)}">
+                                        ${esc(accountDisplay)}
                                     </td>
                                     <td>${platformDisplay}</td>
                                     <td>${productDisplay}</td>
-                                    <td>${session.reason || 'N/A'}</td>
-                                    <td>${new Date(session.join_time).toLocaleString()}</td>
-                                    <td>${session.leave_time ? new Date(session.leave_time).toLocaleString() : 'Active'}</td>
+                                    <td>${esc(session.reason || 'N/A')}</td>
+                                    <td>${parseServerDate(session.join_time).toLocaleString()}</td>
+                                    <td>${session.leave_time ? parseServerDate(session.leave_time).toLocaleString() : 'Active'}</td>
                                     <td>${session.duration_minutes ? session.duration_minutes.toFixed(1) + ' min' : 'N/A'}</td>
                                 </tr>
                             `;
@@ -1859,7 +1889,7 @@
                                 <select class="user-selector" data-panel="${panelNum}" onchange="updateUserPanel(${panelNum}, this.value)" style="padding: 4px 8px; font-size: 0.9rem; border: 1px solid #ddd; border-radius: 4px;">
                                     <option value="">Select User...</option>
                                     ${data.users.map((user, index) => `
-                                        <option value="${index}" ${index < 4 ? 'selected' : ''}>User ${user.uid} (${user.total_active_minutes}min)</option>
+                                        <option value="${index}" ${index < 4 ? 'selected' : ''}>User ${esc(user.uid)} (${esc(user.total_active_minutes)}min)</option>
                                     `).join('')}
                                 </select>
                             </div>
@@ -1909,16 +1939,9 @@
                 platformEntries.reduce((a, b) => a[1] > b[1] ? a : b)[0] : 'Unknown';
             
             // Convert platform ID to readable name
-            const platformMap = {
-                "1": "Web",
-                "2": "iOS", 
-                "3": "Android",
-                "4": "Windows",
-                "5": "macOS",
-                "6": "Linux",
-                "7": "WebRTC"
-            };
-            const mostCommonPlatform = platformMap[mostCommonPlatformId] || mostCommonPlatformId;
+            // Same IDs as mappings.py (served by /api/mappings/platforms)
+            const platformMap = platformMappingCache || DEFAULT_PLATFORM_MAP;
+            const mostCommonPlatform = esc(platformMap[mostCommonPlatformId] || mostCommonPlatformId);
             
             return `
                 <div class="user-metric">
@@ -2064,9 +2087,9 @@
 
         function displayUserAnalytics(data, uid) {
             // Format title with SID like the date formatting
-            let titleText = `User Analytics: ${data.uid}`;
+            let titleText = `User Analytics: ${esc(data.uid)}`;
             if (data.sid) {
-                titleText += `<span style="font-size: 0.75em; color: #999; margin-left: 8px; font-weight: normal;">${data.sid}</span>`;
+                titleText += `<span style="font-size: 0.75em; color: #999; margin-left: 8px; font-weight: normal;">${esc(data.sid)}</span>`;
             }
             document.getElementById('user-analytics-title').innerHTML = titleText;
             
@@ -2097,8 +2120,8 @@
                         <h3>📱 Platform Distribution</h3>
                         ${Object.entries(data.platform_distribution).map(([platform, count]) => `
                             <div class="metric-item">
-                                <span class="metric-label">${platform}</span>
-                                <span class="metric-value">${count} sessions</span>
+                                <span class="metric-label">${esc(platform)}</span>
+                                <span class="metric-value">${esc(count)} sessions</span>
                             </div>
                         `).join('')}
                     </div>
@@ -2107,8 +2130,8 @@
                         <h3>🔧 Product Usage</h3>
                         ${Object.entries(data.product_breakdown).map(([product, minutes]) => `
                             <div class="metric-item">
-                                <span class="metric-label">${product}</span>
-                                <span class="metric-value">${minutes} min</span>
+                                <span class="metric-label">${esc(product)}</span>
+                                <span class="metric-value">${esc(minutes)} min</span>
                             </div>
                         `).join('')}
                     </div>
@@ -2134,7 +2157,7 @@
                         ${data.channels_list.map(channel => `
                             <div class="metric-item">
                                 <span class="metric-label">
-                                    ${channel.channel_name}
+                                    ${esc(channel.channel_name)}
                                     ${channel.is_host ? 
                                         (channel.communication_mode === 1 ? '<span class="role-flag rtc">RTC/Host</span>' : '<span class="role-flag host">ILS/Host</span>') : 
                                         '<span class="role-flag audience">ILS/Audience</span>'}
@@ -2148,7 +2171,7 @@
                     <div class="analytics-card">
                         <h3>⚠️ Quality Insights</h3>
                         <ul class="insights-list">
-                            ${data.quality_insights.map(insight => `<li>${insight}</li>`).join('')}
+                            ${data.quality_insights.map(insight => `<li>${esc(insight)}</li>`).join('')}
                         </ul>
                     </div>
                     ` : ''}
@@ -2342,8 +2365,8 @@
                         <h3>🔧 Product Usage</h3>
                         ${Object.entries(data.product_breakdown).map(([product, minutes]) => `
                             <div class="metric-item">
-                                <span class="metric-label">${product}</span>
-                                <span class="metric-value">${minutes} min</span>
+                                <span class="metric-label">${esc(product)}</span>
+                                <span class="metric-value">${esc(minutes)} min</span>
                             </div>
                         `).join('')}
                     </div>
@@ -2352,8 +2375,8 @@
                         <h3>📱 Platform Usage</h3>
                         ${Object.entries(data.platform_breakdown).map(([platform, minutes]) => `
                             <div class="metric-item">
-                                <span class="metric-label">${platform}</span>
-                                <span class="metric-value">${minutes} min</span>
+                                <span class="metric-label">${esc(platform)}</span>
+                                <span class="metric-value">${esc(minutes)} min</span>
                             </div>
                         `).join('')}
                     </div>
@@ -2445,7 +2468,7 @@
             // Format peak time if available
             let peakTimeDisplay = '';
             if (data.peak_concurrent_time) {
-                const d = new Date(data.peak_concurrent_time);
+                const d = parseServerDate(data.peak_concurrent_time);
                 const dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}/${String(d.getFullYear()).slice(-2)}`;
                 const timeStr = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true }).replace(/\s/g, '');
                 peakTimeDisplay = '<span style=\"font-size: 0.75em; color: #999; margin-left: 8px; font-weight: normal;\">• ' + dateStr + ', ' + timeStr + '</span>';
@@ -2494,7 +2517,7 @@
                         <h3>📈 Session Length Distribution</h3>
                         ${Object.entries(data.session_length_histogram).map(([range, count]) => `
                             <div class="histogram-bar">
-                                <span class="histogram-label">${range}</span>
+                                <span class="histogram-label">${esc(range)}</span>
                                 <div class="histogram-bar-fill" style="width: ${Math.max(20, (count / Math.max(...Object.values(data.session_length_histogram))) * 200)}px">
                                     <span style="margin-left: 8px; color: white; font-size: 0.8rem;">${count}</span>
                                 </div>
@@ -2506,7 +2529,7 @@
                     <div class="analytics-card">
                         <h3>⚠️ Quality Insights</h3>
                         <ul class="insights-list">
-                            ${data.insights.map(insight => `<li>${insight}</li>`).join('')}
+                            ${data.insights.map(insight => `<li>${esc(insight)}</li>`).join('')}
                         </ul>
                     </div>
                     ` : ''}
@@ -3491,16 +3514,16 @@
                     // Use platform mapping from backend
                     const platformMapping = await getPlatformMapping();
                     const platformList = data.filters.platforms.map(id => platformMapping[id] || id).join(', ');
-                    summaryHTML += `Platforms: ${platformList}<br>`;
+                    summaryHTML += `Platforms: ${esc(platformList)}<br>`;
                 }
                 if (data.filters.client_types && data.filters.client_types.length > 0) {
                     const clientTypeNames = {3: 'Local Recording', 8: 'Applets', 10: 'Cloud Recording', 15: 'Media Server', 27: 'Agora Video Moderation', 28: 'Media Pull', 30: 'Media Push', 31: 'Linux Server SDK Send', 32: 'Linux Server SDK Receive', 33: 'Server Gateway', 38: 'Cloud Transcoder Relay', 40: 'RTSA Lite', 41: 'RTSA Pro', 42: 'Web Recording', 43: 'Media Relay', 47: 'STT PubBot', 48: 'STT SubBot', 50: 'Media Gateway', 51: 'Media Gateway Standard Codec', 52: 'Media Gateway Advanced Codec', 54: 'Cloud Transcoder Standard', 55: 'Cloud Transcoder Advanced', 60: 'Conversational AI', 68: 'Real-Time STT', 69: 'RTLS Fallback HLS', 70: 'TEN Gateway', 71: 'SIP Gateway'};
                     const clientTypeList = data.filters.client_types.map(id => clientTypeNames[id] || id).join(', ');
-                    summaryHTML += `Client Types: ${clientTypeList}<br>`;
+                    summaryHTML += `Client Types: ${esc(clientTypeList)}<br>`;
                 }
                 if (data.filters.role && data.filters.role.length > 0) {
                     const roleList = data.filters.role.map(r => r.charAt(0).toUpperCase() + r.slice(1)).join(', ');
-                    summaryHTML += `Roles: ${roleList}<br>`;
+                    summaryHTML += `Roles: ${esc(roleList)}<br>`;
                 }
                 summaryHTML += `</div>`;
             }
@@ -3511,7 +3534,7 @@
                 summaryHTML += `<div style="grid-column: 1 / -1; margin-top: 10px; padding-top: 10px; border-top: 1px solid #ddd;"><strong>Breakdown by Series (${data.series.length}):</strong><br><div style="margin-top: 8px; max-height: ${maxHeight}; overflow-y: auto; overflow-x: hidden;">`;
                 data.series.forEach(series => {
                     summaryHTML += `<div style="margin-bottom: 5px; padding: 5px; background: #f8f9fa; border-radius: 4px; border-left: 3px solid ${series.color};">`;
-                    summaryHTML += `<strong>${series.label}</strong>: ${series.total_minutes.toFixed(2)} minutes`;
+                    summaryHTML += `<strong>${esc(series.label)}</strong>: ${series.total_minutes.toFixed(2)} minutes`;
                     summaryHTML += `</div>`;
                 });
                 summaryHTML += `</div></div>`;

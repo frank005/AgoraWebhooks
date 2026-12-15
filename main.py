@@ -4,6 +4,10 @@ import logging
 from logging.handlers import RotatingFileHandler
 import time
 import functools
+import base64
+import hashlib
+import hmac
+import secrets
 from datetime import datetime, timedelta
 from calendar import monthrange
 from typing import Dict, Any, Optional
@@ -13,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc, and_, or_
 import uvicorn
@@ -281,13 +286,16 @@ class UTF8JSONResponse(FastAPIJSONResponse):
 app.default_response_class = UTF8JSONResponse
 
 # Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # In production, specify exact origins
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The dashboard is served from the same origin, so CORS is only needed for
+# explicitly configured external origins (CORS_ORIGINS in .env).
+if Config.CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=Config.CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
 
 # Rate limiting storage (in production, use Redis or similar)
 rate_limit_storage = {}
@@ -316,7 +324,7 @@ def rate_limit(max_requests: int = 100, window_seconds: int = 60):
             if not request:
                 # If no Request found, try to get it from Depends
                 # This shouldn't happen, but handle gracefully
-                return await func(*args, **kwargs)
+                return await _call(*args, **kwargs)
             
             client_ip = request.client.host if request.client else "unknown"
             current_time = time.time()
@@ -340,7 +348,13 @@ def rate_limit(max_requests: int = 100, window_seconds: int = 60):
                 rate_limit_storage[client_ip] = []
             rate_limit_storage[client_ip].append(current_time)
             
-            return await func(*args, **kwargs)
+            return await _call(*args, **kwargs)
+
+        async def _call(*args, **kwargs):
+            # Sync endpoints run in the threadpool so they don't block the event loop
+            if asyncio.iscoroutinefunction(func):
+                return await func(*args, **kwargs)
+            return await run_in_threadpool(func, *args, **kwargs)
         return wrapper
     return decorator
 
@@ -354,6 +368,65 @@ async def add_security_headers(request: Request, call_next):
         response.headers[header] = value
     
     return response
+
+# HTTP Basic auth for the dashboard and API. The webhook endpoint (Agora can't
+# send credentials; it is protected by the NCS signature instead) and /health
+# (used by the monitor) stay open.
+_AUTH_ENABLED = bool(Config.DASHBOARD_USERNAME and Config.DASHBOARD_PASSWORD)
+if not _AUTH_ENABLED:
+    logger.warning("DASHBOARD_USERNAME/DASHBOARD_PASSWORD not set: dashboard and API are publicly readable")
+
+
+def _is_public_path(request: Request) -> bool:
+    path = request.url.path
+    if path in ("/health", "/favicon.ico") or path.startswith("/.well-known/"):
+        return True
+    parts = path.strip("/").split("/")
+    return request.method == "POST" and len(parts) == 2 and parts[1] == "webhooks"
+
+
+@app.middleware("http")
+async def basic_auth(request: Request, call_next):
+    if not _AUTH_ENABLED or request.method == "OPTIONS" or _is_public_path(request):
+        return await call_next(request)
+    header = request.headers.get("authorization", "")
+    if header.startswith("Basic "):
+        try:
+            username, _, password = base64.b64decode(header[6:]).decode("utf-8").partition(":")
+        except Exception:
+            username, password = "", ""
+        if secrets.compare_digest(username.encode(), Config.DASHBOARD_USERNAME.encode()) and \
+                secrets.compare_digest(password.encode(), Config.DASHBOARD_PASSWORD.encode()):
+            return await call_next(request)
+    return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Agora Webhooks"'})
+
+
+def _ncs_secret_for(app_id: str) -> str:
+    return Config.NCS_SECRETS.get(app_id) or Config.NCS_SECRET
+
+
+def _verify_ncs_signature(app_id: str, body: bytes, headers) -> bool:
+    """Verify Agora NCS signatures (Agora-Signature-V2 = HMAC-SHA256, Agora-Signature = HMAC-SHA1,
+    both hex digests of the raw body keyed with the NCS secret from Agora Console)."""
+    secret = _ncs_secret_for(app_id)
+    if not secret:
+        return not Config.NCS_REQUIRE_SIGNATURE
+    key = secret.encode("utf-8")
+    sig_v2 = headers.get("agora-signature-v2")
+    if sig_v2:
+        expected = hmac.new(key, body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig_v2.strip().lower())
+    sig_v1 = headers.get("agora-signature")
+    if sig_v1:
+        expected = hmac.new(key, body, hashlib.sha1).hexdigest()
+        return hmac.compare_digest(expected, sig_v1.strip().lower())
+    return False
+
+
+# Only RTC channel events (productId 1) are modelled. Other Agora products
+# (Conversational AI, moderation, recording, ...) are acknowledged and skipped
+# so NCS doesn't retry them forever.
+SUPPORTED_PRODUCT_IDS = {1}
 
 # Initialize database on startup
 create_tables()
@@ -386,17 +459,31 @@ async def receive_webhook(app_id: str, request: Request):
             logger.warning(f"Payload too large from {client_ip}")
             raise HTTPException(status_code=413, detail="Payload too large")
         
+        # Verify the NCS signature before trusting anything in the body
+        if not _verify_ncs_signature(app_id, body, request.headers):
+            logger.warning(f"Rejected webhook with missing/invalid NCS signature from {client_ip} for app_id: {app_id}")
+            raise HTTPException(status_code=401, detail="Invalid signature")
+        
+        # Acknowledge (but skip) products other than RTC channel events
+        try:
+            raw = json.loads(body)
+        except ValueError:
+            raw = None
+        if isinstance(raw, dict) and raw.get("productId") not in SUPPORTED_PRODUCT_IDS:
+            logger.info(f"Ignoring unsupported webhook productId={raw.get('productId')} eventType={raw.get('eventType')} for app_id: {app_id}")
+            return JSONResponse(content={"status": "ignored", "message": "Unsupported product"})
+        
         # Parse webhook data
         try:
-            webhook_data = WebhookRequest.parse_raw(body)
+            webhook_data = WebhookRequest.model_validate_json(body)
             logger.debug(f"Parsed webhook: noticeId={webhook_data.noticeId}, eventType={webhook_data.eventType}")
         except Exception as e:
             logger.error(f"Failed to parse webhook data from {client_ip}: {e}")
             logger.error(f"Raw body: {body.decode('utf-8', errors='ignore')[:500]}")
             raise HTTPException(status_code=400, detail="Invalid webhook data")
         
-        # Process webhook asynchronously
-        await webhook_processor.process_webhook(app_id, webhook_data, body.decode('utf-8'))
+        # Process in a worker thread so DB work doesn't block the event loop
+        await run_in_threadpool(webhook_processor.process_webhook, app_id, webhook_data, body.decode('utf-8'))
         
         logger.info(f"Webhook processed successfully for app_id: {app_id}, event_type: {webhook_data.eventType}, product_id: {webhook_data.productId}, platform: {webhook_data.payload.platform}, reason: {webhook_data.payload.reason}, from: {client_ip}")
         return JSONResponse(content={"status": "success", "message": "Webhook processed"})
@@ -414,7 +501,7 @@ async def web_interface(request: Request):
     return templates.TemplateResponse("index.html", {"request": request})
 
 @app.get("/api/channels/{app_id}")
-async def get_channels(
+def get_channels(
     app_id: str, 
     page: int = 1, 
     per_page: int = 30,
@@ -1005,7 +1092,7 @@ async def get_channels(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/channel/{app_id}/{channel_name}")
-async def get_channel_details(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
+def get_channel_details(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
     """Get detailed information for a specific channel session"""
     try:
         # Get channel sessions for the specific session ID
@@ -1153,7 +1240,7 @@ async def get_channel_details(app_id: str, channel_name: str, session_id: str = 
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/user/{app_id}/{uid}")
-async def get_user_metrics(app_id: str, uid: int, db: Session = Depends(get_db)):
+def get_user_metrics(app_id: str, uid: int, db: Session = Depends(get_db)):
     """Get metrics for a specific user"""
     try:
         # Get user sessions
@@ -1187,7 +1274,7 @@ async def get_user_metrics(app_id: str, uid: int, db: Session = Depends(get_db))
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/user/{app_id}/{uid}/detailed")
-async def get_user_detailed_analytics(app_id: str, uid: int, db: Session = Depends(get_db)):
+def get_user_detailed_analytics(app_id: str, uid: int, db: Session = Depends(get_db)):
     """Get detailed user analytics including role switches, platform distribution, and quality insights"""
     try:
         # Get all sessions for this user
@@ -1341,7 +1428,7 @@ async def get_user_detailed_analytics(app_id: str, uid: int, db: Session = Depen
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/channel/{app_id}/{channel_name}/role-analytics")
-async def get_channel_role_analytics(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
+def get_channel_role_analytics(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
     """Get role and product analytics for a specific channel session"""
     try:
         # Get sessions for this channel, optionally filtered by session_id
@@ -1429,7 +1516,7 @@ async def get_channel_role_analytics(app_id: str, channel_name: str, session_id:
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/channel/{app_id}/{channel_name}/quality-metrics")
-async def get_channel_quality_metrics(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
+def get_channel_quality_metrics(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
     """Get quality and health indicators for a specific channel session"""
     try:
         # Get sessions for this channel, optionally filtered by session_id
@@ -1596,7 +1683,7 @@ async def get_channel_quality_metrics(app_id: str, channel_name: str, session_id
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/channel/{app_id}/{channel_name}/multi-user")
-async def get_channel_multi_user_analytics(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
+def get_channel_multi_user_analytics(app_id: str, channel_name: str, session_id: str = None, db: Session = Depends(get_db)):
     """Get multi-user analytics for a specific channel session"""
     try:
         # Get sessions for this channel, optionally filtered by session_id
@@ -1777,7 +1864,7 @@ async def debug_cache():
 
 @app.post("/api/export/{app_id}")
 @rate_limit(max_requests=10, window_seconds=60)  # 10 exports per minute
-async def export_data(app_id: str, request_body: ExportRequest, http_request: Request, db: Session = Depends(get_db)):
+def export_data(app_id: str, request_body: ExportRequest, http_request: Request, db: Session = Depends(get_db)):
     """Export data for a specific App ID with optional filters"""
     try:
         # Set the app_id from the URL path
@@ -1852,7 +1939,7 @@ async def export_data(app_id: str, request_body: ExportRequest, http_request: Re
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/export/{app_id}/channels")
-async def get_export_channels(app_id: str, db: Session = Depends(get_db)):
+def get_export_channels(app_id: str, db: Session = Depends(get_db)):
     """Get list of channels available for export for a specific App ID"""
     try:
         # Get unique channels for the app
@@ -1873,7 +1960,7 @@ async def get_export_channels(app_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/export/{app_id}/date-range")
-async def get_export_date_range(app_id: str, db: Session = Depends(get_db)):
+def get_export_date_range(app_id: str, db: Session = Depends(get_db)):
     """Get available date range for export for a specific App ID"""
     try:
         # Get date range from webhook events
@@ -1902,7 +1989,7 @@ async def get_export_date_range(app_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.post("/api/export/{app_id}/validate")
-async def validate_export_request(app_id: str, request_body: ExportRequest, db: Session = Depends(get_db)):
+def validate_export_request(app_id: str, request_body: ExportRequest, db: Session = Depends(get_db)):
     """Validate export request and return limits information"""
     try:
         # Set the app_id from the URL path
@@ -1927,54 +2014,15 @@ async def validate_export_request(app_id: str, request_body: ExportRequest, db: 
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.post("/api/export/{app_id}/share")
-async def create_public_share(app_id: str, request_body: ExportRequest, db: Session = Depends(get_db)):
-    """Create a public share URL for filtered data"""
-    try:
-        # Set the app_id from the URL path
-        request.app_id = app_id
-        
-        # Parse string dates to datetime objects if they're strings
-        if isinstance(request.start_date, str):
-            request.start_date = datetime.fromisoformat(request.start_date.replace('Z', '+00:00'))
-        if isinstance(request.end_date, str):
-            request.end_date = datetime.fromisoformat(request.end_date.replace('Z', '+00:00'))
-        
-        # Create export service
-        export_service = ExportService(db)
-        
-        # Generate a share token (in production, this would be stored in database)
-        import secrets
-        share_token = secrets.token_urlsafe(32)
-        
-        # Create public share URL
-        share_url = export_service.create_public_share_url(request, share_token)
-        
-        return {
-            "share_url": share_url,
-            "token": share_token,
-            "expires_at": (datetime.utcnow() + timedelta(days=7)).isoformat(),
-            "note": "This is a read-only view of the filtered data"
-        }
-        
-    except Exception as e:
-        logger.error(f"Error creating public share for {app_id}: {e}")
-        raise HTTPException(status_code=500, detail="Internal server error")
+def create_public_share(app_id: str, request_body: ExportRequest):
+    """Public share links for exports are not implemented (no token storage yet).
+    The dashboard's "Share Link" button uses permalinks instead."""
+    raise HTTPException(status_code=501, detail="Public export sharing is not implemented")
 
 @app.get("/api/export/public/{token}")
-async def get_public_share(token: str, db: Session = Depends(get_db)):
-    """Get public share data (read-only)"""
-    try:
-        # In production, you would validate the token and get the original request
-        # For now, we'll return a placeholder response
-        return {
-            "message": "Public share endpoint - token validation and data retrieval would be implemented here",
-            "token": token,
-            "note": "This endpoint would return the filtered data based on the original export request"
-        }
-        
-    except Exception as e:
-        logger.error(f"Error getting public share {token}: {e}")
-        raise HTTPException(status_code=500, detail="Internal server error")
+def get_public_share(token: str):
+    """See create_public_share."""
+    raise HTTPException(status_code=501, detail="Public export sharing is not implemented")
 
 @app.post("/api/analytics/minutes/{app_id}", response_model=MinutesAnalyticsResponse)
 async def get_minutes_analytics(app_id: str, request: Request, db: Session = Depends(get_db)):
@@ -1982,6 +2030,14 @@ async def get_minutes_analytics(app_id: str, request: Request, db: Session = Dep
     try:
         # Get raw request body to handle None values in client_types
         body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    return await run_in_threadpool(_get_minutes_analytics_sync, app_id, body, db)
+
+
+def _get_minutes_analytics_sync(app_id: str, body: dict, db: Session):
+    """Blocking part of get_minutes_analytics (runs in the threadpool)"""
+    try:
         
         # Parse client_types specially to handle None values
         if 'client_types' in body and body['client_types']:
@@ -2485,7 +2541,7 @@ async def get_platform_mapping():
     return {"platform_mapping": PLATFORM_MAPPING}
 
 @app.get("/api/analytics/platforms/{app_id}")
-async def get_platforms_for_app(app_id: str, db: Session = Depends(get_db)):
+def get_platforms_for_app(app_id: str, db: Session = Depends(get_db)):
     """Get available platforms for an app"""
     try:
         platforms = db.query(ChannelSession.platform).filter(
@@ -2516,7 +2572,7 @@ async def get_platforms_for_app(app_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.get("/api/analytics/client-types/{app_id}")
-async def get_client_types_for_app(app_id: str, platform_id: int = None, db: Session = Depends(get_db)):
+def get_client_types_for_app(app_id: str, platform_id: int = None, db: Session = Depends(get_db)):
     """Get available client types for an app, optionally filtered by platform"""
     try:
         query = db.query(ChannelSession.client_type).filter(

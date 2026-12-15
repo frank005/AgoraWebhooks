@@ -1,6 +1,7 @@
 #!/bin/bash
-cd /home/ubuntu/frank/AgoraWebhooks
-sudo pkill -f "python main.py"
+# Restart the app through systemd (never start a second copy by hand:
+# it would fight systemd for the port and could leave root-owned DB/log files).
+set -e
+sudo systemctl restart agora-webhooks
 sleep 2
-sudo PORT=8080 ./venv/bin/python main.py &
-echo "Service started on port 8080"
+systemctl --no-pager --lines=0 status agora-webhooks

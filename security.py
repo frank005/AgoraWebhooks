@@ -123,7 +123,7 @@ class ExportSecurity:
         warnings = []
         
         # Check date range
-        if 'start_date' in request_data and 'end_date' in request_data:
+        if request_data.get('start_date') and request_data.get('end_date'):
             start_date = request_data['start_date']
             end_date = request_data['end_date']
             

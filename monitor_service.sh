@@ -4,8 +4,9 @@
 # This script monitors the service and restarts it if it's not responding
 
 SERVICE_NAME="agora-webhooks"
-HEALTH_URL="http://localhost:8080/health"
-LOG_FILE="/home/ubuntu/frank/AgoraWebhooks/service_monitor.log"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8080/health}"
+LOG_FILE="${MONITOR_LOG_FILE:-$SCRIPT_DIR/service_monitor.log}"
 MAX_RETRIES=3
 RETRY_DELAY=10
 

@@ -120,14 +120,16 @@ The script will:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `DATABASE_URL` | SQLite database path | `sqlite:///./agora_webhooks.db` |
-| `HOST` | Server host | `0.0.0.0` |
-| `PORT` | Server port | `443` |
-| `SSL_CERT_PATH` | SSL certificate path | None |
-| `SSL_KEY_PATH` | SSL private key path | None |
+| `DATABASE_URL` | SQLite database path (switched to WAL mode on startup) | `sqlite:///./agora_webhooks.db` |
+| `HOST` | Bind address; keep on loopback behind nginx | `127.0.0.1` in `env.example` |
+| `PORT` | App port that nginx proxies to | `8080` in `env.example` |
+| `NCS_SECRET` | Agora NCS secret used to verify `Agora-Signature-V2` / `Agora-Signature` for all App IDs | empty |
+| `NCS_SECRETS` | Per-App-ID secrets: `appid1:secret1,appid2:secret2` | empty |
+| `NCS_REQUIRE_SIGNATURE` | Reject webhooks for App IDs that have no secret configured | `false` |
+| `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD` | HTTP Basic login for the dashboard and `/api/*` (webhook URL and `/health` stay open) | empty = no login |
+| `CORS_ORIGINS` | Extra origins allowed to call the API cross-origin | empty = none |
 | `LOG_LEVEL` | Logging level | `INFO` |
 | `LOG_FILE` | Log file path | `agora_webhooks.log` |
-| `MAX_WORKERS` | Background processing workers | `4` |
 
 ### Agora Console Setup
 
@@ -452,11 +454,13 @@ curl https://your-domain.com/debug/cache
 
 ## 🔒 Security
 
-- **HTTPS Only**: Production deployment uses SSL/TLS encryption
-- **Security Headers**: Nginx configured with security headers
-- **Firewall**: UFW configured to allow only necessary ports
-- **No Signature Verification**: Webhooks are accepted without signature validation for simplified operation
-- **Input Validation**: Comprehensive webhook payload validation
+- **HTTPS**: nginx terminates TLS (Let's Encrypt) and proxies to the app on loopback
+- **Webhook signatures**: set `NCS_SECRET` (or `NCS_SECRETS`) to verify Agora's HMAC signatures; set `NCS_REQUIRE_SIGNATURE=true` once every App ID has a secret
+- **Dashboard login**: set `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD`; permalinks shared with others need the same login
+- **Output escaping**: all webhook-sourced text (channel names, accounts, ...) is HTML-escaped in the dashboard
+- **Other Agora products**: webhooks for products other than RTC channel events are acknowledged with 200 and skipped
+- **Backups**: `scripts/backup_db.sh` runs nightly via `agora-webhooks-backup.timer` (7 days kept in `~/backups/agora-webhooks`, optional S3 copy with `BACKUP_S3_URI`)
+- **Firewall**: UFW allows only SSH, 80 and 443
 
 ## 🛠️ Troubleshooting
 

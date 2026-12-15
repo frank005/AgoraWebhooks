@@ -1,6 +1,6 @@
-import asyncio
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Dict, Any, Set
@@ -16,7 +16,11 @@ class WebhookProcessor:
     """Processes webhook events and updates database"""
     
     def __init__(self):
-        self.db = SessionLocal()
+        # A fresh session is opened for each webhook in process_webhook().
+        self.db = None
+        # Webhooks run in a threadpool; the in-memory channel epoch cache and the
+        # session-matching logic assume one event at a time, so serialize them.
+        self._lock = threading.Lock()
         # In-memory cache to track recent noticeIds (max 10 entries)
         self.recent_notice_ids: Set[str] = set()
         self.max_cache_size = 10
@@ -424,7 +428,7 @@ class WebhookProcessor:
             logger.error(f"Error merging provisional sessions for {app_id}/{channel_name}: {e}")
             self.db.rollback()
 
-    async def _process_event_by_type(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
+    def _process_event_by_type(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Process webhook event based on its type"""
         event_type = webhook_data.eventType
         uid = webhook_data.payload.uid
@@ -450,11 +454,11 @@ class WebhookProcessor:
         # Handle user events that require uid and clientSeq
         if uid is not None and client_seq is not None:
             if event_type in [103, 105, 107]:  # User joined channel
-                await self._handle_user_join(app_id, webhook_data, channel_session_id)
+                self._handle_user_join(app_id, webhook_data, channel_session_id)
             elif event_type in [104, 106, 108]:  # User left channel
-                await self._handle_user_leave(app_id, webhook_data, channel_session_id)
+                self._handle_user_leave(app_id, webhook_data, channel_session_id)
             elif event_type in [111, 112]:  # Role changes
-                await self._handle_role_change(app_id, webhook_data, channel_session_id)
+                self._handle_role_change(app_id, webhook_data, channel_session_id)
         else:
             # Log which specific field is missing for better debugging
             missing_fields = []
@@ -473,7 +477,17 @@ class WebhookProcessor:
             "active_channel_sessions": self.active_channel_sessions
         }
 
-    async def process_webhook(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str):
+    def process_webhook(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str):
+        """Process one webhook. Blocking: call it from a worker thread, not the event loop."""
+        with self._lock:
+            self.db = SessionLocal()
+            try:
+                self._process_webhook_locked(app_id, webhook_data, raw_payload)
+            finally:
+                self.db.close()
+                self.db = None
+
+    def _process_webhook_locked(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str):
         """Process a webhook event and update relevant tables for the specific App ID"""
         try:
             logger.info(f"Processing webhook for App ID: {app_id}, Event Type: {webhook_data.eventType}, Notice ID: {webhook_data.noticeId}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
@@ -490,7 +504,7 @@ class WebhookProcessor:
             channel_session_id = self._get_channel_session_id_for_event(app_id, webhook_data)
             
             # Store raw webhook event (automatically creates tables if they don't exist)
-            await self._store_webhook_event(app_id, webhook_data, raw_payload, channel_session_id)
+            self._store_webhook_event(app_id, webhook_data, raw_payload, channel_session_id)
             
             # Log unknown values for future mapping
             log_unknown_values(
@@ -501,10 +515,10 @@ class WebhookProcessor:
             )
             
             # Process based on event type
-            await self._process_event_by_type(app_id, webhook_data, channel_session_id)
+            self._process_event_by_type(app_id, webhook_data, channel_session_id)
             
             # Update metrics
-            await self._update_metrics(app_id, webhook_data, channel_session_id)
+            self._update_metrics(app_id, webhook_data, channel_session_id)
             
             self.db.commit()
             logger.info(f"Successfully processed webhook for App ID: {app_id}, Event Type: {webhook_data.eventType}, Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}")
@@ -514,7 +528,7 @@ class WebhookProcessor:
             logger.error(f"Error processing webhook for App ID {app_id}: {e}")
             raise
     
-    async def _store_webhook_event(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str, channel_session_id: str = None):
+    def _store_webhook_event(self, app_id: str, webhook_data: WebhookRequest, raw_payload: str, channel_session_id: str = None):
         """Store raw webhook event in database"""
         # Note: Duplicate checking is now handled by in-memory cache in process_webhook()
         
@@ -536,7 +550,7 @@ class WebhookProcessor:
         )
         self.db.add(event)
     
-    async def _handle_user_join(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
+    def _handle_user_join(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Handle user join event using clientSeq for proper ordering"""
         join_time = datetime.fromtimestamp(webhook_data.payload.ts)
         uid = webhook_data.payload.uid
@@ -555,7 +569,7 @@ class WebhookProcessor:
         if existing_session:
             # Check if this is an out-of-order event using clientSeq
             # If clientSeq <= lastClientSeq, ignore (duplicate/old event)
-            if hasattr(existing_session, 'last_client_seq') and client_seq <= existing_session.last_client_seq:
+            if existing_session.last_client_seq is not None and client_seq <= existing_session.last_client_seq:
                 logger.info(f"Ignoring duplicate/old join event for user {uid}, clientSeq {client_seq} <= {existing_session.last_client_seq}")
                 return
             
@@ -598,7 +612,8 @@ class WebhookProcessor:
                 account=webhook_data.payload.account,
                 is_host=is_host,
                 communication_mode=communication_mode,
-                role_switches=0
+                role_switches=0,
+                last_client_seq=client_seq
             )
             self.db.add(session)
             logger.info(f"Created new session for user {uid} in channel {channel_name} (epoch: {channel_session_id}), Product ID: {webhook_data.productId}, Platform: {webhook_data.payload.platform}, Reason: {webhook_data.payload.reason}, Role: {'Host' if is_host else 'Audience'}")
@@ -654,7 +669,7 @@ class WebhookProcessor:
             existing_session.last_client_seq = client_seq
             existing_session.updated_at = datetime.utcnow()
     
-    async def _handle_user_leave(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
+    def _handle_user_leave(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Handle user leave event - close existing session with out-of-order handling"""
         leave_time = datetime.fromtimestamp(webhook_data.payload.ts)
         uid = webhook_data.payload.uid
@@ -725,7 +740,7 @@ class WebhookProcessor:
             else:
                 logger.warning(f"No open session found for user {uid} leave event and no duration provided")
 
-    async def _handle_role_change(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
+    def _handle_role_change(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Handle role change events (111, 112) - track role switches and communication mode"""
         uid = webhook_data.payload.uid
         channel_name = webhook_data.payload.channelName
@@ -790,7 +805,7 @@ class WebhookProcessor:
             # Note: When join event arrives later, it should check for pending role changes
             # For now, the role event is stored in role_events table and can be applied retroactively
     
-    async def _update_metrics(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
+    def _update_metrics(self, app_id: str, webhook_data: WebhookRequest, channel_session_id: str = None):
         """Update aggregated metrics tables"""
         # This will be called after each webhook to update daily metrics
         # For now, we'll implement a simple version that updates metrics
@@ -809,13 +824,13 @@ class WebhookProcessor:
             channel_session_id = self.active_channel_sessions.get(session_key)
         
         # Update channel metrics
-        await self._update_channel_metrics(app_id, channel_name, event_datetime, channel_session_id)
+        self._update_channel_metrics(app_id, channel_name, event_datetime, channel_session_id)
         
         # Update user metrics only if uid is available
         if uid is not None:
-            await self._update_user_metrics(app_id, uid, channel_name, event_datetime, channel_session_id)
+            self._update_user_metrics(app_id, uid, channel_name, event_datetime, channel_session_id)
     
-    async def _update_channel_metrics(self, app_id: str, channel_name: str, date: datetime, channel_session_id: str = None):
+    def _update_channel_metrics(self, app_id: str, channel_name: str, date: datetime, channel_session_id: str = None):
         """Update or create channel metrics for a specific date and channel session"""
         # First, try to find existing metrics for this exact combination
         metrics = self.db.query(ChannelMetrics).filter(
@@ -915,7 +930,7 @@ class WebhookProcessor:
             
             metrics.updated_at = datetime.utcnow()
     
-    async def _update_user_metrics(self, app_id: str, uid: int, channel_name: str, date: datetime, channel_session_id: str = None):
+    def _update_user_metrics(self, app_id: str, uid: int, channel_name: str, date: datetime, channel_session_id: str = None):
         """Update or create user metrics for a specific date and channel session"""
         # First, try to find existing metrics for this exact combination
         metrics = self.db.query(UserMetrics).filter(
@@ -974,5 +989,6 @@ class WebhookProcessor:
             metrics.updated_at = datetime.utcnow()
     
     def close(self):
-        """Close database connection"""
-        self.db.close()
+        """Kept for compatibility; sessions are closed after each webhook."""
+        if self.db is not None:
+            self.db.close()
