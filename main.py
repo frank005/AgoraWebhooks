@@ -286,8 +286,7 @@ class UTF8JSONResponse(FastAPIJSONResponse):
 app.default_response_class = UTF8JSONResponse
 
 # Add CORS middleware
-# The dashboard is served from the same origin, so CORS is only needed for
-# explicitly configured external origins (CORS_ORIGINS in .env).
+# Open by default (public demo); set CORS_ORIGINS in .env to restrict.
 if Config.CORS_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
@@ -374,7 +373,7 @@ async def add_security_headers(request: Request, call_next):
 # (used by the monitor) stay open.
 _AUTH_ENABLED = bool(Config.DASHBOARD_USERNAME and Config.DASHBOARD_PASSWORD)
 if not _AUTH_ENABLED:
-    logger.warning("DASHBOARD_USERNAME/DASHBOARD_PASSWORD not set: dashboard and API are publicly readable")
+    logger.info("Dashboard login disabled (DASHBOARD_USERNAME/DASHBOARD_PASSWORD not set): dashboard and API are public")
 
 
 def _is_public_path(request: Request) -> bool:

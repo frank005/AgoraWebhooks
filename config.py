@@ -28,8 +28,8 @@ class Config:
     DASHBOARD_USERNAME = os.getenv("DASHBOARD_USERNAME", "")
     DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 
-    # Comma-separated list of origins allowed to call the API cross-origin (default: none)
-    CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+    # Comma-separated list of origins allowed to call the API cross-origin ("*" = any, the default)
+    CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
     
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")

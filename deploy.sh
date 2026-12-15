@@ -88,7 +88,6 @@ if [ -f .env ] && [ "$FORCE" = false ]; then
     print_status ".env exists, keeping it"
 else
     [ -f .env ] && cp .env ".env.bak.$STAMP" && print_status "Backed up .env to .env.bak.$STAMP"
-    DASH_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
     cat > .env <<EOF
 # Database
 DATABASE_URL=sqlite:///./agora_webhooks.db
@@ -103,19 +102,19 @@ NCS_SECRET=
 NCS_SECRETS=
 NCS_REQUIRE_SIGNATURE=false
 
-# Dashboard / API login (HTTP Basic auth)
-DASHBOARD_USERNAME=admin
-DASHBOARD_PASSWORD=${DASH_PASS}
+# Optional dashboard / API login (HTTP Basic auth). Empty = public dashboard.
+DASHBOARD_USERNAME=
+DASHBOARD_PASSWORD=
 
-# Extra origins allowed to call the API cross-origin (comma-separated; empty = none)
-CORS_ORIGINS=
+# Origins allowed to call the API cross-origin (comma-separated; * = any)
+CORS_ORIGINS=*
 
 # Logging
 LOG_LEVEL=INFO
 LOG_FILE=agora_webhooks.log
 EOF
     chmod 600 .env
-    print_status "Created .env (dashboard user 'admin', password: ${DASH_PASS})"
+    print_status "Created .env (public dashboard, no webhook signature check; see comments in .env to enable)"
 fi
 
 # --- systemd units ----------------------------------------------------------------
@@ -263,4 +262,4 @@ fi
 
 print_status "Done. Agora Console webhook URL: https://<your-domain>/{app_id}/webhooks"
 grep -q '^NCS_SECRET=.\+' .env || grep -q '^NCS_SECRETS=.\+' .env || \
-    print_warning "No NCS secret set in .env: webhook signatures are not being verified"
+    print_status "Webhook signature check is off (no NCS secret in .env): any sender is accepted"
